@@ -7,7 +7,8 @@ Layout on disk (``data_dir``)::
     index.json                registry-style index of published tags
     portal/state.json         release bookkeeping (atomic JSON)
     portal/articles/<key>/    verified artifacts (source of truth to re-publish)
-    work/                     scratch space for uploads
+    portal/candidates/<key>/  rebase candidate layouts (layers hard-linked)
+    work/                     scratch space for uploads and candidate staging
 
 Publishing only ever adds blobs and atomically rewrites ``index.json``; a
 failure therefore leaves the previous tag resolution untouched.
@@ -16,6 +17,7 @@ failure therefore leaves the previous tag resolution untouched.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import os
 import shutil
@@ -39,13 +41,25 @@ from .oci import (
 )
 from .util import atomic_write_bytes, atomic_write_json, json_bytes, utcnow
 from .versions import compare_versions, parse_version
+from .rebase import RebasedImage
 
 STATE_VERSION = 1
 TAG_ANNOTATION = "org.opencontainers.image.ref.name"
 CREATED_ANNOTATION = "org.opencontainers.image.created"
 VERSION_ANNOTATION = "org.opencontainers.image.version"
+CANDIDATE_ANNOTATION = "org.opencontainers.image.rebase.candidate"
+
+CANDIDATE_PENDING = "pending"
+CANDIDATE_READY = "ready"
+CANDIDATE_FAILED = "failed"
+
+
 class StoreError(Exception):
     """A publish attempt failed; the previous tag stays in place."""
+
+
+class CandidateError(StoreError):
+    """A candidate operation failed or used an invalid state."""
 
 
 @dataclass
@@ -96,6 +110,7 @@ def _empty_state() -> dict[str, Any]:
         "stateVersion": STATE_VERSION,
         "current": None,
         "versions": {},
+        "candidates": {},
         "attempts": [],
         "updatedAt": utcnow(),
     }
@@ -115,6 +130,7 @@ class Store:
         self.portal_dir = self.root / "portal"
         self.state_path = self.portal_dir / "state.json"
         self.articles_dir = self.portal_dir / "articles"
+        self.candidates_dir = self.portal_dir / "candidates"
         self.work_dir = cfg.data_dir / "work"
         self._lock_path = self.portal_dir / ".lock"
         # Re-entrancy guard: a single request may legitimately nest locks
@@ -128,6 +144,7 @@ class Store:
         (self.root / "blobs" / "sha256").mkdir(parents=True, exist_ok=True)
         self.portal_dir.mkdir(parents=True, exist_ok=True)
         self.articles_dir.mkdir(parents=True, exist_ok=True)
+        self.candidates_dir.mkdir(parents=True, exist_ok=True)
         self.work_dir.mkdir(parents=True, exist_ok=True)
         marker = self.root / "oci-layout"
         if not marker.exists():
@@ -186,6 +203,7 @@ class Store:
         if not isinstance(doc, dict) or doc.get("stateVersion") != STATE_VERSION:
             raise StoreError("状态文件版本不受支持")
         doc.setdefault("versions", {})
+        doc.setdefault("candidates", {})
         doc.setdefault("attempts", [])
         return doc
 
@@ -655,6 +673,258 @@ class Store:
         state = self.read_state()
         items = [a for a in state.get("attempts", []) if a.get("version") == version]
         return list(reversed(items[-limit:]))
+
+    # -- rebase candidates --------------------------------------------------
+    def candidate_artifact_dir(self, candidate: str, arch: str) -> Path:
+        return self.candidates_dir / f"{candidate}-{arch}"
+
+    def _link_or_copy_blob(self, digest: str, destination_root: Path) -> None:
+        """Reuse an in-store blob for a candidate layout.
+
+        Hard links are preferred so candidate generation writes no layer
+        bytes; a cross-device fallback copies instead.  The source blob is
+        content-addressed and already verified.
+        """
+
+        source = blob_file(self.root, digest)
+        if not source.is_file():
+            raise StoreError(f"对象库缺少层对象 {digest}")
+        target = blob_file(destination_root, digest)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            if target.stat().st_size != source.stat().st_size:
+                raise StoreError(f"候选目录中 {digest} 大小异常")
+            return
+        try:
+            os.link(source, target)
+        except OSError as exc:
+            if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EMLINK, errno.EOPNOTSUPP):
+                raise StoreError(f"复用层对象 {digest} 失败：{exc}") from exc
+            # Cross-device or unsupported hard link: fall back to a single
+            # streamed copy (the blob's content is already verified).
+            shutil.copyfile(source, target)
+        os.chmod(target, 0o644)
+
+    def materialise_candidate(
+        self,
+        candidate: str,
+        arch: str,
+        rebased: RebasedImage,
+        platform: dict[str, Any],
+        *,
+        app_version: str,
+        old_base_version: str,
+        new_base_version: str,
+    ) -> dict[str, Any]:
+        """Write the rebased layout for one architecture (metadata only).
+
+        Every referenced layer blob is reused from the object store; only the
+        new manifest/config/index JSON documents are written.  The finished
+        layout is fully verified before its descriptor is returned.
+        """
+
+        destination = self.candidate_artifact_dir(candidate, arch)
+        # Stage inside the data volume so the final os.replace() is an atomic
+        # same-filesystem rename.
+        staging = self.work_dir / f"candidate-{uuid.uuid4().hex}"
+        staging.mkdir(parents=True)
+        try:
+            (staging / "blobs" / "sha256").mkdir(parents=True, exist_ok=True)
+            # Reuse every layer blob already present in the object store.
+            for digest in rebased.required_blobs:
+                self._link_or_copy_blob(digest, staging)
+            # The config document is new metadata: write, then address it.
+            config_bytes = json_bytes(rebased.config)
+            config_digest = make_digest("sha256", config_bytes)
+            config_path = blob_file(staging, config_digest)
+            atomic_write_bytes(config_path, config_bytes)
+            self.add_blob_file(config_path, config_digest, len(config_bytes))
+
+            manifest = dict(rebased.manifest)
+            manifest["schemaVersion"] = 2
+            manifest["mediaType"] = MANIFEST_MEDIA_TYPE
+            manifest["config"] = {
+                "mediaType": (rebased.manifest.get("config") or {}).get(
+                    "mediaType", "application/vnd.oci.image.config.v1+json"
+                ),
+                "digest": config_digest,
+                "size": len(config_bytes),
+            }
+            manifest_bytes = json_bytes(manifest)
+            manifest_digest = make_digest("sha256", manifest_bytes)
+            manifest_path = blob_file(staging, manifest_digest)
+            atomic_write_bytes(manifest_path, manifest_bytes)
+            self.add_blob_file(manifest_path, manifest_digest, len(manifest_bytes))
+
+            platform_desc = dict(platform or {})
+            platform_desc.setdefault("architecture", arch)
+            platform_desc.setdefault("os", "linux")
+            index_document = {
+                "schemaVersion": 2,
+                "mediaType": INDEX_MEDIA_TYPE,
+                "manifests": [
+                    {
+                        "mediaType": MANIFEST_MEDIA_TYPE,
+                        "digest": manifest_digest,
+                        "size": len(manifest_bytes),
+                        "platform": platform_desc,
+                    }
+                ],
+                "annotations": {
+                    TAG_ANNOTATION: candidate,
+                    VERSION_ANNOTATION: candidate,
+                    CANDIDATE_ANNOTATION: "true",
+                },
+            }
+            atomic_write_bytes(
+                staging / "index.json", json_bytes(index_document)
+            )
+            atomic_write_bytes(
+                staging / "oci-layout",
+                json_bytes({"imageLayoutVersion": "1.0.0"}),
+            )
+            report = verify_layout(
+                staging, self.cfg.max_blob_bytes, self.cfg.max_json_bytes
+            )
+            if not report.ok:
+                raise StoreError(
+                    f"候选 {candidate}（{arch}）生成后核验失败："
+                    + "；".join(report.errors[:5])
+                )
+            if report.arch != arch:
+                raise StoreError(
+                    f"候选 {candidate}（{arch}）架构解析为 {report.arch}"
+                )
+            atomic_write_json(
+                staging / "artifact.json",
+                {
+                    "candidate": candidate,
+                    "arch": arch,
+                    "manifestDigest": manifest_digest,
+                    "configDigest": config_digest,
+                    "platform": platform_desc,
+                    "appVersion": app_version,
+                    "oldBaseVersion": old_base_version,
+                    "newBaseVersion": new_base_version,
+                    "baseLayerCount": rebased.base_layer_count,
+                    "keptAppLayerCount": rebased.kept_app_layer_count,
+                    "matchedLayerDigests": list(rebased.matched_layer_digests),
+                    "matchedDiffIds": list(rebased.matched_diff_ids),
+                    "verifiedAt": utcnow(),
+                },
+            )
+            if destination.exists():
+                shutil.rmtree(destination)
+            os.replace(staging, destination)
+        finally:
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+        return {
+            "arch": arch,
+            "manifestDigest": manifest_digest,
+            "manifestSize": len(manifest_bytes),
+            "configDigest": config_digest,
+            "platform": platform_desc,
+            "baseLayerCount": rebased.base_layer_count,
+            "keptAppLayerCount": rebased.kept_app_layer_count,
+            "artifactKey": f"{candidate}-{arch}",
+            "verifiedAt": utcnow(),
+        }
+
+    def candidate_source(self, candidate: str, arch: str) -> Path | None:
+        path = self.candidate_artifact_dir(candidate, arch)
+        return path if (path / "artifact.json").is_file() else None
+
+    def verify_candidate_dir(self, path: Path) -> VerificationReport:
+        return verify_layout(
+            path, self.cfg.max_blob_bytes, self.cfg.max_json_bytes
+        )
+
+    def remove_candidate_dir(self, candidate: str, arch: str) -> None:
+        path = self.candidate_artifact_dir(candidate, arch)
+        if path.exists() and self.candidates_dir.resolve() in path.resolve().parents:
+            shutil.rmtree(path, ignore_errors=True)
+
+    # -- candidate state ----------------------------------------------------
+    def candidate_view(self, state: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        state = state or self.read_state()
+        candidates = state.get("candidates") or {}
+        rows: list[dict[str, Any]] = []
+        for candidate, entry in candidates.items():
+            arch_entries = entry.get("arches") or {}
+            missing = [a for a in self.cfg.arches if a not in arch_entries]
+            statuses = {
+                a: (arch_entries.get(a) or {}).get("status", CANDIDATE_PENDING)
+                for a in self.cfg.arches
+            }
+            if any(value == CANDIDATE_FAILED for value in statuses.values()):
+                overall = CANDIDATE_FAILED
+            elif not missing and all(
+                value == CANDIDATE_READY for value in statuses.values()
+            ):
+                overall = CANDIDATE_READY
+            else:
+                overall = CANDIDATE_PENDING
+            rows.append(
+                {
+                    "candidate": candidate,
+                    "appVersion": entry.get("appVersion"),
+                    "oldBaseVersion": entry.get("oldBaseVersion"),
+                    "newBaseVersion": entry.get("newBaseVersion"),
+                    "status": overall,
+                    "committed": bool(entry.get("committed")),
+                    "arches": {
+                        arch: arch_entries.get(arch) for arch in self.cfg.arches
+                    },
+                    "missing": missing,
+                    "createdAt": entry.get("createdAt"),
+                    "updatedAt": entry.get("updatedAt"),
+                    "errors": [
+                        {
+                            "arch": arch,
+                            "detail": (arch_entries.get(arch) or {}).get("error"),
+                        }
+                        for arch in self.cfg.arches
+                        if (arch_entries.get(arch) or {}).get("error")
+                    ],
+                }
+            )
+
+        def sort_key(row: dict[str, Any]) -> tuple[int, ...]:
+            parsed = parse_version(row["candidate"])
+            return parsed.parts if parsed else (0,)
+
+        rows.sort(key=sort_key, reverse=True)
+        return rows
+
+    def candidate_artifacts_for_publish(
+        self, candidate: str
+    ) -> dict[str, dict[str, Any]]:
+        """Turn a ready candidate into the artifacts map used by publish."""
+
+        state = self.read_state()
+        entry = (state.get("candidates") or {}).get(candidate)
+        if not entry:
+            raise CandidateError(f"候选版 {candidate} 不存在")
+        artifacts: dict[str, dict[str, Any]] = {}
+        for arch in self.cfg.arches:
+            arch_entry = (entry.get("arches") or {}).get(arch)
+            if not arch_entry or arch_entry.get("status") != CANDIDATE_READY:
+                raise CandidateError(
+                    f"候选版 {candidate} 的 {arch} 架构尚未生成成功"
+                )
+            source = self.candidate_source(candidate, arch)
+            if source is None:
+                raise CandidateError(
+                    f"候选版 {candidate} 的 {arch} 架构产物目录缺失"
+                )
+            artifacts[arch] = {
+                "manifestDigest": arch_entry["manifestDigest"],
+                "manifestSize": int(arch_entry["manifestSize"]),
+                "configDigest": arch_entry.get("configDigest"),
+                "platform": arch_entry.get("platform") or {"architecture": arch},
+            }
+        return artifacts
 
     def current_index_document(self) -> tuple[dict[str, Any], str] | None:
         state = self.read_state()

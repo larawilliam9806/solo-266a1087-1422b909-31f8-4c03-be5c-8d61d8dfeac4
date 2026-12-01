@@ -20,6 +20,21 @@ amd64 与 arm64 各自独立构建、各自上传，但**发布时共用一个�
 | 重提该版已核验产物可重试发布 | 重复提交会触发 `retry`，或点击版本页「重试发布」按钮 |
 | 网页标出各版缺的架构 | 首页每行显示 `amd64 ✓` / `arm64 缺失` 与「缺 arm64」 |
 | 下载现行标签指向的镜像索引 | `/tags/<tag>/index.json`，另有 `/exports/current.oci` 下载可离线导入的完整布局 tar |
+| 基础镜像换基候选 | 首页「基础镜像换基」卡片：选两架构均核验通过的应用版/旧基础版/新基础版并填候选版号，逐架构核对前缀后只写元数据生成候选；两架构齐备后才开放一起提交 |
+
+## 基础镜像换基（复用应用层）
+
+基础镜像升级后不必重新构建应用镜像：发布员在首页选择**两架构都已核验通过**的应用版、旧基础版与兼容的新基础版，再填写候选版号即可生成候选版。每个架构独立处理，规则如下：
+
+1. **层数一致**：应用版、旧基础版、新基础版的 manifest `layers` 数量必须与各自 config 的 `rootfs.diff_ids` 数量一致，任一不符即拒绝（失败信息会标出架构）。
+2. **前缀核对**：逐架构确认旧基础版的层描述符摘要（`digest`/`size`/`mediaType`）与应用版 manifest 的对应前缀逐层吻合，且旧基础版的 `diff_ids` 与应用版 config 的对应前缀也完全一致。两组前缀任一不吻合都会拒绝，并注明架构与不吻合的层序号。
+3. **替换前缀**：用新基础版的层描述符与 `diff_ids` 替换上述两组前缀，应用层（顺序、描述符）原样保留；config 中的启动配置（`config`、`history`、环境变量、入口点等）整体保留，仅重写 `rootfs.diff_ids`。
+4. **只写元数据**：新 manifest / config / index 按规范重新序列化，引用的 `size` 与 `digest` 全部重新计算；镜像层 blob 直接以硬链接复用对象库里已核验的对象（跨文件系统时退回复制），候选目录 `portal/candidates/<候选版>-<架构>/` 不产生新的层数据。生成后还会对候选布局整体跑一次严格核验。
+5. **两架构齐备才开放提交**：候选状态为 `pending / ready / failed`，任一架构失败都会在首页与候选详情页标出原因；只有全部架构 `ready` 才出现「一起提交发布」按钮。提交走原有发布通道（嵌套索引、原子替换 `index.json`、标签只升不降），提交前会再次核验候选产物。
+6. **不阻塞普通流程**：候选生成是独立状态区（`state.json` 的 `candidates`），普通提交与后台自动发布不会等待候选，也不会被失败的候选影响；后台 reconcile 不会自动发布候选。
+7. **失败可重试**：未提交的候选可按架构重试或整体删除；已提交的候选版号冻结，不能重新生成或删除。
+
+CI 可调用 `POST /candidates/generate/json`（字段 `candidateVersion/appVersion/oldBaseVersion/newBaseVersion`），返回每个架构的生成结果与失败原因。
 
 ## 快速开始（docker compose）
 
@@ -78,6 +93,12 @@ app-1.4.2-amd64/
 | `POST /submit` | 表单提交（`artifact` 文件 / `local_path` 本地产物），逐项隔离 |
 | `POST /publish/retry/<版号>` | 重新核验已存产物并重试发布 |
 | `POST /submit/json` | `{"paths": [...]}`，给 CI 调用，返回每项核验结果 |
+| `POST /candidates/generate` | 表单发起换基候选（应用版/旧基础版/新基础版/候选版号） |
+| `POST /candidates/generate/json` | CI 用换基接口，逐架构返回生成结果（失败含架构标注） |
+| `GET /candidates/<候选版号>` | 候选详情：逐架构状态、清单摘要、层数与失败原因 |
+| `POST /candidates/<候选版号>/commit` | 两架构齐备后一起提交发布 |
+| `POST /candidates/<候选版号>/retry` | 重试未成功的架构（已成功的跳过） |
+| `POST /candidates/<候选版号>/delete` | 删除未提交的候选及其产物目录 |
 | `GET /tags/<tag>/index.json` | 下载现行标签指向的镜像索引（`application/vnd.oci.image.index.v1+json`） |
 | `GET /exports/current.oci` | 下载现行标签的完整 OCI 布局 tar（含 index、ocilayout、全部 blob） |
 | `GET /healthz` | 健康检查 |
@@ -124,7 +145,7 @@ python3 scripts/make_sample_oci.py /tmp/demo --arch arm64 --version 1.0.0
 RELEASE_ARTIFACT_DIR=/tmp/demo RELEASE_DATA_DIR=/tmp/demo-data python3 -m gunicorn wsgi:app
 ```
 
-测试覆盖：版本解析与名称分类、对象缺失/截断/摘要不符/重复键/架构冲突、首份保留、自动发布、只升不降、写失败保留旧标签与重试、缺失架构展示、索引与布局下载、解压路径穿越/链接/压缩炸弹、后台 reconciler 与重启后状态恢复。
+测试覆盖：版本解析与名称分类、对象缺失/截断/摘要不符/重复键/架构冲突、首份保留、自动发布、只升不降、写失败保留旧标签与重试、缺失架构展示、索引与布局下载、解压路径穿越/链接/压缩炸弹、后台 reconciler 与重启后状态恢复，以及换基候选的层数/diff_id 一致性、层摘要与 diff_ids 双前缀核对、前缀替换与应用层顺序/启动配置保留、元数据硬链接复用、逐架构失败定位与重试、齐备前禁止提交、普通发布不被候选阻塞、候选重启恢复与网页/JSON 接口。
 
 ## 部署注意
 

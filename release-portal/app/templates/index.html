@@ -40,6 +40,119 @@
 </section>
 
 <section class="card">
+  <h2>基础镜像换基 · 生成候选版</h2>
+  <p class="hint">
+    选择两架构都已核验通过的应用版、旧基础版与兼容的新基础版，并填写候选版号。
+    服务会逐架构核对旧基础版的层摘要与 <code>rootfs.diff_ids</code> 是否与应用版前缀吻合，
+    再用新基础版替换这两组前缀；应用层顺序与启动配置保持不变，仅写入新的元数据，
+    镜像层直接复用盘内对象。两个架构都生成成功后，才会在下方开放「一起提交」。
+  </p>
+  {% if complete_versions %}
+  <form method="post" action="{{ url_for('generate_candidate') }}" class="submit-form">
+    <div class="form-row form-grid">
+      <div>
+        <label for="app_version">应用版（两架构已核验）</label>
+        <select id="app_version" name="app_version" required>
+          {% for version in complete_versions %}<option value="{{ version }}">{{ version }}</option>{% endfor %}
+        </select>
+      </div>
+      <div>
+        <label for="old_base_version">旧基础版（两架构已核验）</label>
+        <select id="old_base_version" name="old_base_version" required>
+          {% for version in complete_versions %}<option value="{{ version }}">{{ version }}</option>{% endfor %}
+        </select>
+      </div>
+      <div>
+        <label for="new_base_version">新基础版（两架构已核验）</label>
+        <select id="new_base_version" name="new_base_version" required>
+          {% for version in complete_versions %}<option value="{{ version }}">{{ version }}</option>{% endfor %}
+        </select>
+      </div>
+      <div>
+        <label for="candidate_version">候选版号</label>
+        <input id="candidate_version" name="candidate_version" type="text"
+               inputmode="numeric" pattern="[vV]?[0-9]+(\.[0-9]+)*"
+               placeholder="例如 2.1.0" required>
+      </div>
+    </div>
+    <button type="submit">生成候选版（逐架构核验前缀后换基）</button>
+  </form>
+  {% else %}
+    <p class="hint">还没有两架构都核验通过的版本，无法发起换基；请先在上方提交应用版与基础版产物。</p>
+  {% endif %}
+</section>
+
+{% if candidates %}
+<section class="card">
+  <h2>候选版状态</h2>
+  <table class="versions">
+    <thead>
+      <tr>
+        <th>候选版号</th>
+        <th>换基组合</th>
+        {% for arch in arches %}<th>{{ arch }}</th>{% endfor %}
+        <th>状态</th>
+        <th>操作</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in candidates %}
+      <tr class="{% if row.status == 'ready' %}is-current{% elif row.status == 'failed' %}is-incomplete{% endif %}">
+        <td><a href="{{ url_for('candidate_detail', candidate=row.candidate) }}">{{ row.candidate }}</a></td>
+        <td class="hint">
+          应用 {{ row.appVersion }}<br>
+          基础 {{ row.oldBaseVersion }} → {{ row.newBaseVersion }}
+        </td>
+        {% for arch in arches %}
+          {% set arch_row = row.arches.get(arch) %}
+          <td>
+            {% if arch_row and arch_row.status == 'ready' %}
+              <span class="pill pill-ok">{{ arch }} ✓</span>
+            {% elif arch_row and arch_row.status == 'failed' %}
+              <span class="pill pill-error">{{ arch }} 失败</span>
+            {% else %}
+              <span class="pill pill-missing">{{ arch }} 待生成</span>
+            {% endif %}
+          </td>
+        {% endfor %}
+        <td>
+          {% if row.committed %}
+            <span class="state state-current">已提交发布</span>
+          {% elif row.status == 'ready' %}
+            <span class="state state-ready">两架构齐备，可提交</span>
+          {% elif row.status == 'failed' %}
+            <span class="state state-error">生成失败
+              {% if row.errors %}（{% for item in row.errors %}{{ item.arch }}{% if not loop.last %}、{% endif %}{% endfor %}）{% endif %}
+            </span>
+          {% else %}
+            <span class="state state-incomplete">生成中 / 缺 {{ row.missing|join('、') }}</span>
+          {% endif %}
+        </td>
+        <td class="actions">
+          <a href="{{ url_for('candidate_detail', candidate=row.candidate) }}">详情</a>
+          {% if not row.committed %}
+            {% if row.status == 'ready' %}
+              <form method="post" action="{{ url_for('commit_candidate', candidate=row.candidate) }}">
+                <button type="submit" class="link-button">一起提交发布</button>
+              </form>
+            {% else %}
+              <form method="post" action="{{ url_for('retry_candidate', candidate=row.candidate) }}">
+                <button type="submit" class="link-button">重试生成</button>
+              </form>
+            {% endif %}
+            <form method="post" action="{{ url_for('delete_candidate', candidate=row.candidate) }}">
+              <button type="submit" class="link-button danger">删除</button>
+            </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
+
+<section class="card">
   <div class="card-head">
     <h2>版本状态</h2>
     {% if current %}

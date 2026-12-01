@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block title %}候选版 {{ row.candidate }}{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('index') }}">← 返回总览</a></p>
+
+<section class="card">
+  <div class="card-head">
+    <h2>候选版 {{ row.candidate }}</h2>
+    <div class="current">
+      应用版 <code>{{ row.appVersion }}</code> ·
+      旧基础版 <code>{{ row.oldBaseVersion }}</code> →
+      新基础版 <code>{{ row.newBaseVersion }}</code>
+    </div>
+  </div>
+
+  {% if row.committed %}
+    <div class="banner" style="background:#e8f6ed;border:1px solid #a9dcbd;color:#14663a;">
+      该候选版已提交发布。
+    </div>
+  {% elif row.status == 'ready' %}
+    <div class="banner" style="background:#e8f6ed;border:1px solid #a9dcbd;color:#14663a;">
+      两个架构的候选均已生成并通过核验，可返回总览一起提交。
+    </div>
+  {% elif row.status == 'failed' %}
+    <div class="banner banner-error">
+      部分架构生成失败，失败原因已在下表标出；修正后可重试生成。提交入口在两架构齐备前保持关闭。
+    </div>
+  {% else %}
+    <div class="banner banner-error">尚有架构未生成成功。</div>
+  {% endif %}
+
+  <table class="arches">
+    <thead>
+      <tr>
+        <th>架构</th><th>状态</th><th>清单摘要</th><th>基础层 / 应用层</th><th>说明</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for arch in arches %}
+        {% set arch_row = row.arches.get(arch) %}
+        <tr>
+          <td>{{ arch }}</td>
+          <td>
+            {% if arch_row and arch_row.status == 'ready' %}
+              <span class="pill pill-ok">已生成 ✓</span>
+            {% elif arch_row and arch_row.status == 'failed' %}
+              <span class="pill pill-error">失败</span>
+            {% else %}
+              <span class="pill pill-missing">待生成</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if arch_row and arch_row.manifestDigest %}
+              <code>{{ arch_row.manifestDigest }}</code>
+            {% else %}—{% endif %}
+          </td>
+          <td>
+            {% if arch_row and arch_row.status == 'ready' %}
+              新基础 {{ arch_row.baseLayerCount }} 层 · 保留应用 {{ arch_row.keptAppLayerCount }} 层
+            {% else %}—{% endif %}
+          </td>
+          <td>
+            {% if arch_row and arch_row.error %}
+              <span class="missing">{{ arch_row.error }}</span>
+            {% elif arch_row and arch_row.status == 'ready' %}
+              层摘要与 diff_ids 前缀均已核对吻合
+            {% else %}—{% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <div class="actions">
+    {% if not row.committed %}
+      {% if row.status == 'ready' %}
+        <form method="post" action="{{ url_for('commit_candidate', candidate=row.candidate) }}">
+          <button type="submit">一起提交发布到标签 {{ tag }}</button>
+        </form>
+      {% else %}
+        <form method="post" action="{{ url_for('retry_candidate', candidate=row.candidate) }}">
+          <button type="submit">重试生成失败架构</button>
+        </form>
+      {% endif %}
+      <form method="post" action="{{ url_for('delete_candidate', candidate=row.candidate) }}">
+        <button type="submit" class="link-button danger">删除候选版</button>
+      </form>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}

@@ -25,6 +25,7 @@ from flask import (
 )
 
 from .config import Config, load_config
+from .candidates import CandidateManager
 from .oci import (
     INDEX_MEDIA_TYPE,
     MANIFEST_MEDIA_TYPE,
@@ -95,8 +96,10 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     store = Store(cfg)
     store.initialise()
     manager = ReleaseManager(cfg, store)
+    candidate_manager = CandidateManager(cfg, store)
     app.extensions["store"] = store
     app.extensions["release_manager"] = manager
+    app.extensions["candidate_manager"] = candidate_manager
 
     @app.context_processor
     def inject_globals() -> dict[str, Any]:
@@ -116,13 +119,17 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         try:
             state = store.read_state()
             versions = store.version_view(state)
+            candidate_rows = store.candidate_view(state)
             current = state.get("current")
             error = None
         except StoreError as exc:
-            versions, current, error = [], None, str(exc)
+            versions, candidate_rows, current, error = [], [], None, str(exc)
+        complete_versions = [row["version"] for row in versions if row["complete"]]
         return render_template(
             "index.html",
             versions=versions,
+            candidates=candidate_rows,
+            complete_versions=complete_versions,
             current=current,
             error=error,
             local_artifacts=list_local_artifacts(cfg),
@@ -165,6 +172,116 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         else:
             flash(f"{version}：{result.detail}", "info")
         return redirect(url_for("version_detail", version=version))
+
+    # -- base-image rebase candidates --------------------------------------
+    def _candidate_form() -> tuple[str, str, str, str] | None:
+        candidate = (request.form.get("candidate_version") or "").strip()
+        app_version = (request.form.get("app_version") or "").strip()
+        old_base = (request.form.get("old_base_version") or "").strip()
+        new_base = (request.form.get("new_base_version") or "").strip()
+        if not all((candidate, app_version, old_base, new_base)):
+            flash("请完整选择应用版、旧基础版、新基础版并填写候选版号", "error")
+            return None
+        return candidate, app_version, old_base, new_base
+
+    def _flash_candidate(result: Any) -> None:
+        if result.ok:
+            if result.committed:
+                flash(result.detail or f"候选版 {result.candidate} 已提交发布", "success")
+            else:
+                flash(
+                    f"候选版 {result.candidate} 两架构均已生成，可在原入口一起提交",
+                    "success",
+                )
+            return
+        parts = [result.detail or "候选生成失败"]
+        for generation in result.generations:
+            if not generation.ok:
+                parts.append(f"[{generation.arch}] {generation.detail}")
+        flash("；".join(parts), "error")
+
+    @app.post("/candidates/generate")
+    def generate_candidate() -> Response:
+        picked = _candidate_form()
+        if picked is None:
+            return redirect(url_for("index"))
+        candidate, app_version, old_base, new_base = picked
+        # Generation is synchronous and isolated per architecture; it never
+        # touches the tag or the normal submit/auto-publish flow.
+        result = candidate_manager.generate(
+            candidate, app_version, old_base, new_base
+        )
+        _flash_candidate(result)
+        return redirect(url_for("index"))
+
+    @app.post("/candidates/<candidate>/commit")
+    def commit_candidate(candidate: str) -> Response:
+        if parse_version(candidate) is None:
+            abort(404)
+        result = candidate_manager.commit(candidate)
+        _flash_candidate(result)
+        return redirect(url_for("index"))
+
+    @app.post("/candidates/<candidate>/retry")
+    def retry_candidate(candidate: str) -> Response:
+        if parse_version(candidate) is None:
+            abort(404)
+        result = candidate_manager.retry(candidate)
+        _flash_candidate(result)
+        return redirect(url_for("index"))
+
+    @app.post("/candidates/<candidate>/delete")
+    def delete_candidate(candidate: str) -> Response:
+        if parse_version(candidate) is None:
+            abort(404)
+        result = candidate_manager.delete(candidate)
+        _flash_candidate(result)
+        return redirect(url_for("index"))
+
+    @app.get("/candidates/<candidate>")
+    def candidate_detail(candidate: str) -> Response:
+        if parse_version(candidate) is None:
+            abort(404)
+        try:
+            state = store.read_state()
+        except StoreError as exc:
+            abort(500, description=str(exc))
+        row = next(
+            (
+                item
+                for item in store.candidate_view(state)
+                if item["candidate"] == candidate
+            ),
+            None,
+        )
+        if row is None:
+            abort(404)
+        return render_template("candidate.html", row=row)
+
+    @app.post("/candidates/generate/json")
+    def generate_candidate_json() -> Response:
+        """Machine-facing rebase entry point for CI pipelines."""
+
+        payload = request.get_json(silent=True) or {}
+        try:
+            candidate = str(payload["candidateVersion"]).strip()
+            app_version = str(payload["appVersion"]).strip()
+            old_base = str(payload["oldBaseVersion"]).strip()
+            new_base = str(payload["newBaseVersion"]).strip()
+        except (KeyError, TypeError):
+            return (
+                jsonify(
+                    {
+                        "error": "需要 candidateVersion/appVersion/"
+                        "oldBaseVersion/newBaseVersion 四个字段"
+                    }
+                ),
+                400,
+            )
+        result = candidate_manager.generate(
+            candidate, app_version, old_base, new_base
+        )
+        return jsonify(result.to_dict()), (200 if result.ok else 422)
 
     def stage_archive(path: Path, name: str, work: Path) -> Path | None:
         """Extract a server-side archive into ``work`` (nothing escapes the

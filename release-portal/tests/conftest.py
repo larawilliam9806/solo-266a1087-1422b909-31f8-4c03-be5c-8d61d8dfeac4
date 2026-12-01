@@ -129,6 +129,82 @@ def tar_directory(source: Path, target: Path, arc_root: str | None = None) -> Pa
     return target
 
 
+def build_image(
+    root: Path,
+    arch: str,
+    version: str,
+    layer_payloads: list[bytes],
+    *,
+    config_extra: dict[str, Any] | None = None,
+    os_name: str = "linux",
+) -> dict[str, Any]:
+    """Build a single-arch OCI layout from explicit layer payloads.
+
+    Unlike :func:`make_layout`, the caller fully controls the layer chain so
+    rebase tests can stack a base prefix and application layers.
+    """
+
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "oci-layout").write_text(
+        json.dumps({"imageLayoutVersion": "1.0.0"}), encoding="utf-8"
+    )
+    layer_descriptors = []
+    diff_ids = []
+    for payload in layer_payloads:
+        layer_descriptors.append(
+            {
+                "mediaType": LAYER_MT,
+                "digest": write_blob(root, payload),
+                "size": len(payload),
+            }
+        )
+        diff_ids.append(digest(payload))
+    config = {
+        "architecture": arch,
+        "os": os_name,
+        "created": "2026-01-01T00:00:00Z",
+        "config": {"Cmd": ["/bin/app", "serve"], "Env": ["APP_MODE=prod"]},
+        "rootfs": {"type": "layers", "diff_ids": diff_ids},
+        "history": [{"created": "2026-01-01T00:00:00Z", "created_by": f"build {version}"}],
+    }
+    if config_extra:
+        config.update(config_extra)
+    config_bytes = canonical(config)
+    config_digest = write_blob(root, config_bytes)
+    manifest = {
+        "schemaVersion": 2,
+        "mediaType": MANIFEST_MT,
+        "config": {"mediaType": CONFIG_MT, "digest": config_digest, "size": len(config_bytes)},
+        "layers": layer_descriptors,
+    }
+    manifest_bytes = canonical(manifest)
+    manifest_digest = write_blob(root, manifest_bytes)
+    descriptor = {
+        "mediaType": MANIFEST_MT,
+        "digest": manifest_digest,
+        "size": len(manifest_bytes),
+        "platform": {"architecture": arch, "os": os_name},
+    }
+    index = {
+        "schemaVersion": 2,
+        "mediaType": INDEX_MT,
+        "manifests": [descriptor],
+        "annotations": {
+            "org.opencontainers.image.version": version,
+            "org.opencontainers.image.ref.name": version,
+        },
+    }
+    (root / "index.json").write_bytes(canonical(index))
+    return {
+        "root": root,
+        "manifest": manifest_digest,
+        "config": config_digest,
+        "layers": [d["digest"] for d in layer_descriptors],
+        "diff_ids": diff_ids,
+        "layer_payloads": list(layer_payloads),
+    }
+
+
 @pytest.fixture()
 def app_config(tmp_path: Path) -> dict[str, Any]:
     data = tmp_path / "data"
